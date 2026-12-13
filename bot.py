@@ -40,11 +40,11 @@ async def _process_photo(message: Message, data: bytes) -> None:
     
     try:
         # Шаг 1: Анализ
-        await status_msg.edit_text("🧠 Считаю кожу и черты лица...")
+        await status_msg.edit_text("🧠 Считаю индекс грязнульности...")
         result = analyze(data)
         
         # Шаг 2: Формирование ответа
-        await status_msg.edit_text("📊 Формирую отчет...")
+        await status_msg.edit_text("Формирую ответ...")
         
         def g(key, default=0.0): return result.get(key, default)
         
