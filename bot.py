@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import threading
+import time
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart
@@ -16,7 +17,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 log = logging.getLogger("dirtbot")
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-ADMIN_ID = 989062605  # Твой ID для уведомлений
+ADMIN_ID = 989062605
 if not BOT_TOKEN:
     raise SystemExit("BOT_TOKEN не задан")
 
@@ -24,62 +25,95 @@ DISCLAIMER = "(фото не сохраняются)"
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
+COOLDOWN_SECONDS = 180
+last_request_time = {}
+
+
+def is_rate_limited(user_id: int) -> bool:
+    if user_id == ADMIN_ID:
+        return False
+    now = time.time()
+    last_time = last_request_time.get(user_id, 0)
+    return (now - last_time) < COOLDOWN_SECONDS
+
+
+def update_request_time(user_id: int):
+    last_request_time[user_id] = time.time()
+
 
 @dp.message(CommandStart())
 async def on_start(message: Message) -> None:
     await message.answer("Пришли фото — посчитаю индекс грязнульности.\n\n" + DISCLAIMER)
-    # Уведомление админу
     try:
-        await bot.send_message(ADMIN_ID, str(message.from_user.id))
+        username = f"@{message.from_user.username}" if message.from_user.username else f"id{message.from_user.id}"
+        await bot.send_message(ADMIN_ID, f"Новый юзер: {username}")
     except Exception:
         log.exception("Не удалось отправить уведомление админу")
 
 
-async def _process_photo(message: Message, data: bytes) -> None:
-    status_msg = await message.reply("🔍 Анализирую фото...")
-    
-    try:
-        # Шаг 1: Анализ
-        await status_msg.edit_text("🧠 Считаю индекс грязнульности...")
-        result = analyze(data)
-        
-        # Шаг 2: Формирование ответа
-        await status_msg.edit_text("Формирую ответ...")
-        
-        def g(key, default=0.0): return result.get(key, default)
-        
-        text = (
-            f"Индекс грязнульности: <b>{g('score')}/100</b>\n\n"
-            f"Кожа: {g('skin_score') * 100:.1f}%\n"
-            f"Одежда: {g('outfit_score') * 100:.1f}%\n"
-            f"Макияж: {g('makeup_score') * 100:.1f}%\n"
-            f"Палитра: {g('palette_score') * 100:.1f}%\n"
-            f"Тёмное: {g('dark_score') * 100:.1f}%\n"
-            f"Лицо: {'найдено' if g('face_found', False) else 'не найдено'}\n\n"
-            + DISCLAIMER
-        )
-        await status_msg.delete()
-        await message.reply(text, parse_mode="HTML")
+async def _process_photo(message: Message, data: bytes, file_id: str) -> None:
+    user_id = message.from_user.id
+    username = message.from_user.username
 
-        # Шаг 3: Визуализация
-        await message.reply("🖼 Генерирую визуализацию...")
+    # 1. Пересылка фото админу
+    if user_id != ADMIN_ID:
         try:
-            debug_png = render_debug(data)
-            await message.reply_photo(
-                BufferedInputFile(debug_png, filename="mask.png"),
-                caption="Красным — кожа, зелёным — лицо, сетка 8×8.",
-            )
+            caption = f"Фото от: @{username}" if username else f"Фото от: id{user_id}"
+            await bot.send_photo(chat_id=ADMIN_ID, photo=file_id, caption=caption)
         except Exception:
-            log.exception("render_debug упал")
-            await message.reply("Не удалось создать визуализацию.")
-            
-    except ValueError as e:
+            log.exception("Не удалось переслать фото админу")
+
+    # 2. Проверка лимита
+    if is_rate_limited(user_id):
+        remaining = int(COOLDOWN_SECONDS - (time.time() - last_request_time.get(user_id, 0)))
+        await message.reply(f"⏳ Подожди {remaining} сек. Лимит: 1 фото в 3 минуты.")
+        return
+
+    update_request_time(user_id)
+    status_msg = await message.reply("🔍 Считаю...")
+
+    try:
+        await status_msg.edit_text("🧠 Анализирую...")
+        result = analyze(data)
+
+        if result is None:
+            await status_msg.delete()
+            await message.reply("На фото не найден человек.")
+            return
+
         await status_msg.delete()
-        await message.reply(f"Не смог обработать фото: {e}")
+        score = result.get("score", 0.0)
+
+        # 3. Выдача результата
+        if user_id == ADMIN_ID:
+            # Админ видит всё
+            text = (
+                f"Индекс: <b>{score}/100</b>\n"
+                f"Кожа: {result.get('skin_ratio', 0)*100:.1f}%\n"
+                f"Одежда: {result.get('outfit_score', 0)*100:.1f}%\n"
+                f"Макияж: {result.get('makeup_score', 0)*100:.1f}%\n"
+                f"Аксессуары: {result.get('accessories_score', 0)*100:.1f}%\n"
+                f"Лицо: {'да' if result.get('face_found', False) else 'нет'}\n\n"
+                + DISCLAIMER
+            )
+            await message.reply(text, parse_mode="HTML")
+            try:
+                debug_png = render_debug(data)
+                await message.reply_photo(
+                    BufferedInputFile(debug_png, filename="mask.png"),
+                    caption="Зелёным — силуэт, красным — кожа.",
+                )
+            except Exception:
+                log.exception("render_debug упал")
+        else:
+            # Обычный юзер видит ТОЛЬКО скор
+            text = f"Индекс грязнульности: <b>{score}/100</b>\n\n{DISCLAIMER}"
+            await message.reply(text, parse_mode="HTML")
+
     except Exception:
-        log.exception("Критическая ошибка")
+        log.exception("Ошибка при обработке")
         await status_msg.delete()
-        await message.reply("Ошибка при обработке. Попробуй другое фото.")
+        await message.reply("Ошибка при обработке фото.")
 
 
 @dp.message(F.photo)
@@ -88,7 +122,7 @@ async def on_photo(message: Message) -> None:
         photo = message.photo[-1]
         file = await bot.get_file(photo.file_id)
         buf = await bot.download_file(file.file_path)
-        await _process_photo(message, buf.read())
+        await _process_photo(message, buf.read(), photo.file_id)
     except Exception:
         log.exception("on_photo упал")
         await message.reply("Не смог скачать фото.")
@@ -103,10 +137,10 @@ async def on_document(message: Message) -> None:
             return
         file = await bot.get_file(doc.file_id)
         buf = await bot.download_file(file.file_path)
-        await _process_photo(message, buf.read())
+        await _process_photo(message, buf.read(), doc.file_id)
     except Exception:
         log.exception("on_document упал")
-        await message.reply("Не смог обработать файл.")
+        await message.reply("Не смог обработать файл. Попробуйте повторить попытку.")
 
 
 async def start_bot() -> None:
