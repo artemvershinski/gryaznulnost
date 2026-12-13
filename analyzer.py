@@ -1,6 +1,9 @@
 import cv2
 import numpy as np
 
+# Загружаем каскад Хаара для поиска лиц (встроен в OpenCV, не требует скачивания)
+face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml')
+
 
 # ---------- Маска кожи (2 из 3 цветовых методов, без Otsu) ----------
 
@@ -52,7 +55,7 @@ def skin_mask(bgr: np.ndarray) -> np.ndarray:
     return mask
 
 
-# ---------- Вспомогательное: наибольшая связная компонента ----------
+# ---------- Вспомогательные функции ----------
 
 def _largest_component(mask: np.ndarray) -> np.ndarray:
     """Оставляет только наибольшую по площади связную компоненту бинарной маски."""
@@ -61,14 +64,23 @@ def _largest_component(mask: np.ndarray) -> np.ndarray:
     num, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
     if num <= 1:
         return np.zeros_like(mask)
-    # stats[:, cv2.CC_STAT_AREA], компонента 0 — фон
     areas = stats[1:, cv2.CC_STAT_AREA]
     best = 1 + int(np.argmax(areas))
     out = (labels == best).astype(np.uint8) * 255
     return out
 
 
-# ---------- Силуэт человека (GrabCut, мягкие подсказки) ----------
+def find_face(bgr: np.ndarray):
+    """Ищет лицо с помощью каскадов Хаара. Возвращает координаты (x, y, w, h) или None."""
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    faces = face_cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(30, 30))
+    if len(faces) > 0:
+        # Возвращаем самое большое лицо (главное на фото)
+        return max(faces, key=lambda f: f[2] * f[3])
+    return None
+
+
+# ---------- Силуэт человека (GrabCut) ----------
 
 def person_mask_grabcut(bgr: np.ndarray) -> np.ndarray:
     """GrabCut с мягкими подсказками: PR_BGD по краю, PR_FGD по коже и центру."""
@@ -76,14 +88,10 @@ def person_mask_grabcut(bgr: np.ndarray) -> np.ndarray:
     skin = skin_mask(bgr)
     skin_main = _largest_component(skin)
 
-    # Всё — вероятный фон, кроме центрального прямоугольника и кожи
     mask = np.full((h, w), cv2.GC_PR_BGD, np.uint8)
-
     x0, y0 = int(w * 0.1), int(h * 0.1)
     x1, y1 = int(w * 0.9), int(h * 0.9)
     mask[y0:y1, x0:x1] = cv2.GC_PR_FGD
-
-    # Кожа (только крупнейшая компонента) — вероятный передний план
     mask[skin_main > 0] = cv2.GC_PR_FGD
 
     bgd_model = np.zeros((1, 65), np.float64)
@@ -98,8 +106,19 @@ def person_mask_grabcut(bgr: np.ndarray) -> np.ndarray:
         (mask == cv2.GC_FGD) | (mask == cv2.GC_PR_FGD), 255, 0
     ).astype(np.uint8)
 
-    # Оставить только наибольшую связную компоненту силуэта
     person = _largest_component(person)
+    
+    # Если лицо найдено, но силуэт слишком мал (GrabCut не захватил тело),
+    # принудительно расширяем область под лицом
+    face = find_face(bgr)
+    if face is not None:
+        fx, fy, fw, fh = face
+        if (person > 0).sum() < 0.20 * (h * w):
+            body_w = int(fw * 2.5)
+            body_x = max(0, fx - int(fw * 0.75))
+            body_y = fy
+            body_h = h - fy
+            cv2.rectangle(person, (body_x, body_y), (body_x + body_w, h), 255, -1)
 
     kernel = np.ones((7, 7), np.uint8)
     person = cv2.morphologyEx(person, cv2.MORPH_CLOSE, kernel)
@@ -131,6 +150,41 @@ def texture_penalty(bgr: np.ndarray, skin: np.ndarray) -> float:
     return 1.0 - 0.5 * (mean_std - 15.0) / 25.0
 
 
+# ---------- Детекция «заливки фоном» ----------
+
+def is_fill_background(bgr: np.ndarray, skin: np.ndarray, penalty: float) -> bool:
+    """
+    Заливка = одна связная компонента кожи >60% кадра И нет лица И идеально гладкая текстура.
+    """
+    # 1. Если нашли лицо — это точно человек, а не заливка
+    if find_face(bgr) is not None:
+        return False
+        
+    # 2. Если есть хоть какая-то текстура (тени/изгибы тела) — это не заливка
+    if penalty < 1.0:
+        return False
+        
+    total_skin = float((skin > 0).sum())
+    if total_skin == 0:
+        return False
+        
+    h, w = skin.shape
+    frame_area = float(h * w)
+    num, labels, stats, _ = cv2.connectedComponentsWithStats(skin, connectivity=8)
+    if num <= 1:
+        return False
+        
+    best = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    area = float(stats[best, cv2.CC_STAT_AREA])
+    bw = float(stats[best, cv2.CC_STAT_WIDTH])
+    bh = float(stats[best, cv2.CC_STAT_HEIGHT])
+    
+    if area / total_skin > 0.60 and (bw * bh) / frame_area > 0.60:
+        return True
+        
+    return False
+
+
 # ---------- Подготовка ----------
 
 def _prepare(image_bytes: bytes, max_side: int = 512) -> np.ndarray:
@@ -143,34 +197,6 @@ def _prepare(image_bytes: bytes, max_side: int = 512) -> np.ndarray:
     if scale < 1.0:
         bgr = cv2.resize(bgr, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
     return bgr
-
-
-# ---------- Детекция «заливки фоном» по связности кожи ----------
-
-def is_fill_background(skin: np.ndarray, penalty: float) -> bool:
-    """
-    Заливка = одна связная компонента кожи занимает >60% площади всей кожи
-    И её bbox покрывает >60% кадра И текстура гладкая (penalty == 1.0).
-    """
-    if penalty < 1.0:
-        return False
-    total_skin = float((skin > 0).sum())
-    if total_skin == 0:
-        return False
-    h, w = skin.shape
-    frame_area = float(h * w)
-    num, labels, stats, _ = cv2.connectedComponentsWithStats(skin, connectivity=8)
-    if num <= 1:
-        return False
-    best = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
-    area = float(stats[best, cv2.CC_STAT_AREA])
-    bw = float(stats[best, cv2.CC_STAT_WIDTH])
-    bh = float(stats[best, cv2.CC_STAT_HEIGHT])
-    if total_skin == 0:
-        return False
-    if area / total_skin > 0.60 and (bw * bh) / frame_area > 0.60:
-        return True
-    return False
 
 
 # ---------- Общий расчёт ----------
@@ -193,7 +219,7 @@ def _compute(bgr: np.ndarray):
     person_coverage = person_area / frame_area
 
     penalty = texture_penalty(bgr, skin)
-    fill = is_fill_background(skin, penalty)
+    fill = is_fill_background(bgr, skin, penalty)
 
     if fill:
         effective = 0.1
