@@ -2,7 +2,7 @@ import cv2
 import numpy as np
 
 
-# ---------- Маска кожи (цветовые пороги, без ИИ) ----------
+# ---------- Маска кожи (2 из 3 цветовых методов, без Otsu) ----------
 
 def _skin_mask_ycbcr(bgr: np.ndarray) -> np.ndarray:
     ycrcb = cv2.cvtColor(bgr, cv2.COLOR_BGR2YCrCb)
@@ -13,15 +13,6 @@ def _skin_mask_ycbcr(bgr: np.ndarray) -> np.ndarray:
         (y >= 60)
     )
     return mask.astype(np.uint8) * 255
-
-
-def _skin_mask_ycbcr_otsu(bgr: np.ndarray) -> np.ndarray:
-    """Порог Otsu по каналу Cr (YCrCb) после размытия. Возвращает 0/255."""
-    ycrcb = cv2.cvtColor(bgr, cv2.COLOR_BGR2YCrCb)
-    _, cr, _ = cv2.split(ycrcb)
-    cr_blur = cv2.GaussianBlur(cr, (5, 5), 0)
-    _, mask = cv2.threshold(cr_blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    return mask
 
 
 def _skin_mask_hsv(bgr: np.ndarray) -> np.ndarray:
@@ -45,38 +36,55 @@ def _skin_mask_kovac(bgr: np.ndarray) -> np.ndarray:
 
 
 def skin_mask(bgr: np.ndarray) -> np.ndarray:
-    """Голосование 3 из 4 цветовых методов + морфология."""
+    """Голосование 2 из 3 цветовых методов + морфология."""
     m1 = _skin_mask_ycbcr(bgr)
     m2 = _skin_mask_hsv(bgr)
     m3 = _skin_mask_kovac(bgr)
-    m4 = _skin_mask_ycbcr_otsu(bgr)
     votes = (
         (m1 > 0).astype(np.uint8) +
         (m2 > 0).astype(np.uint8) +
-        (m3 > 0).astype(np.uint8) +
-        (m4 > 0).astype(np.uint8)
+        (m3 > 0).astype(np.uint8)
     )
-    mask = (votes >= 3).astype(np.uint8) * 255
+    mask = (votes >= 2).astype(np.uint8) * 255
     kernel = np.ones((5, 5), np.uint8)
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
     return mask
 
 
-# ---------- Силуэт человека (GrabCut, инициализация маской) ----------
+# ---------- Вспомогательное: наибольшая связная компонента ----------
+
+def _largest_component(mask: np.ndarray) -> np.ndarray:
+    """Оставляет только наибольшую по площади связную компоненту бинарной маски."""
+    if mask.dtype != np.uint8:
+        mask = mask.astype(np.uint8)
+    num, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    if num <= 1:
+        return np.zeros_like(mask)
+    # stats[:, cv2.CC_STAT_AREA], компонента 0 — фон
+    areas = stats[1:, cv2.CC_STAT_AREA]
+    best = 1 + int(np.argmax(areas))
+    out = (labels == best).astype(np.uint8) * 255
+    return out
+
+
+# ---------- Силуэт человека (GrabCut, мягкие подсказки) ----------
 
 def person_mask_grabcut(bgr: np.ndarray) -> np.ndarray:
-    """GrabCut с маской из кожи (GC_INIT_WITH_MASK). Возвращает 0/255 маску человека."""
+    """GrabCut с мягкими подсказками: PR_BGD по краю, PR_FGD по коже и центру."""
     h, w = bgr.shape[:2]
     skin = skin_mask(bgr)
+    skin_main = _largest_component(skin)
 
-    # Вне центрального прямоугольника — фон, внутри — probable foreground
-    mask = np.full((h, w), cv2.GC_BGD, np.uint8)
+    # Всё — вероятный фон, кроме центрального прямоугольника и кожи
+    mask = np.full((h, w), cv2.GC_PR_BGD, np.uint8)
+
     x0, y0 = int(w * 0.1), int(h * 0.1)
     x1, y1 = int(w * 0.9), int(h * 0.9)
-    region = mask[y0:y1, x0:x1]          # view: запись попадёт в mask
-    region[:] = cv2.GC_PR_FGD
-    region[skin[y0:y1, x0:x1] > 0] = cv2.GC_FGD
+    mask[y0:y1, x0:x1] = cv2.GC_PR_FGD
+
+    # Кожа (только крупнейшая компонента) — вероятный передний план
+    mask[skin_main > 0] = cv2.GC_PR_FGD
 
     bgd_model = np.zeros((1, 65), np.float64)
     fgd_model = np.zeros((1, 65), np.float64)
@@ -84,26 +92,27 @@ def person_mask_grabcut(bgr: np.ndarray) -> np.ndarray:
     try:
         cv2.grabCut(bgr, mask, None, bgd_model, fgd_model, 5, cv2.GC_INIT_WITH_MASK)
     except cv2.error:
-        # Если GrabCut не смог — возвращаем пустую маску
         return np.zeros((h, w), np.uint8)
 
     person = np.where(
         (mask == cv2.GC_FGD) | (mask == cv2.GC_PR_FGD), 255, 0
     ).astype(np.uint8)
 
-    # Морфология: закрыть дыры, убрать шум
+    # Оставить только наибольшую связную компоненту силуэта
+    person = _largest_component(person)
+
     kernel = np.ones((7, 7), np.uint8)
     person = cv2.morphologyEx(person, cv2.MORPH_CLOSE, kernel)
     person = cv2.morphologyEx(person, cv2.MORPH_OPEN, kernel)
     return person
 
 
-# ---------- Текстурный штраф: «кожа» ли это или ткань телесного цвета ----------
+# ---------- Текстурный штраф ----------
 
 def texture_penalty(bgr: np.ndarray, skin: np.ndarray) -> float:
     """
-    Если внутри маски кожи высокая локальная дисперсия — это скорее ткань
-    (кружево, принт, сетка), а не голая кожа. Возвращает множитель 0.5..1.0.
+    Если внутри маски кожи высокая локальная дисперсия — это скорее ткань.
+    Возвращает множитель 0.5..1.0.
     """
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
     mean = cv2.boxFilter(gray.astype(np.float32), -1, (9, 9))
@@ -115,7 +124,6 @@ def texture_penalty(bgr: np.ndarray, skin: np.ndarray) -> float:
         return 1.0
 
     mean_std = float(vals.mean())
-    # Эмпирика: гладкая кожа std ~5-15, ткань с принтом ~25-50
     if mean_std <= 15.0:
         return 1.0
     if mean_std >= 40.0:
@@ -123,7 +131,7 @@ def texture_penalty(bgr: np.ndarray, skin: np.ndarray) -> float:
     return 1.0 - 0.5 * (mean_std - 15.0) / 25.0
 
 
-# ---------- Подготовка изображения ----------
+# ---------- Подготовка ----------
 
 def _prepare(image_bytes: bytes, max_side: int = 512) -> np.ndarray:
     arr = np.frombuffer(image_bytes, dtype=np.uint8)
@@ -137,7 +145,35 @@ def _prepare(image_bytes: bytes, max_side: int = 512) -> np.ndarray:
     return bgr
 
 
-# ---------- Основной расчёт (общий для analyze и render_debug) ----------
+# ---------- Детекция «заливки фоном» по связности кожи ----------
+
+def is_fill_background(skin: np.ndarray, penalty: float) -> bool:
+    """
+    Заливка = одна связная компонента кожи занимает >60% площади всей кожи
+    И её bbox покрывает >60% кадра И текстура гладкая (penalty == 1.0).
+    """
+    if penalty < 1.0:
+        return False
+    total_skin = float((skin > 0).sum())
+    if total_skin == 0:
+        return False
+    h, w = skin.shape
+    frame_area = float(h * w)
+    num, labels, stats, _ = cv2.connectedComponentsWithStats(skin, connectivity=8)
+    if num <= 1:
+        return False
+    best = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    area = float(stats[best, cv2.CC_STAT_AREA])
+    bw = float(stats[best, cv2.CC_STAT_WIDTH])
+    bh = float(stats[best, cv2.CC_STAT_HEIGHT])
+    if total_skin == 0:
+        return False
+    if area / total_skin > 0.60 and (bw * bh) / frame_area > 0.60:
+        return True
+    return False
+
+
+# ---------- Общий расчёт ----------
 
 def _compute(bgr: np.ndarray):
     h, w = bgr.shape[:2]
@@ -156,28 +192,18 @@ def _compute(bgr: np.ndarray):
     global_skin = float((skin > 0).sum()) / frame_area
     person_coverage = person_area / frame_area
 
-    # Штраф по текстуре считаем по коже всего кадра:
-    # он нужен для проверки «заливки фоном», см. ниже
     penalty = texture_penalty(bgr, skin)
+    fill = is_fill_background(skin, penalty)
 
-    # Гибрид: доверяем силуэту, если он выглядит нормально;
-    # иначе используем глобальную маску кожи
-    if person_coverage < 0.15 or skin_ratio_person < 0.3 * global_skin:
-        effective = global_skin
+    if fill:
+        effective = 0.1
     else:
-        effective = max(global_skin, skin_ratio_person)
-
-    # Заливка фоном телесного цвета: почти весь кадр — гладкая «кожа»
-    if global_skin > 0.85 and penalty == 1.0:
-        effective *= 0.3
+        effective = skin_ratio_person
 
     effective = max(0.0, min(1.0, effective))
+    score = max(0.0, min(100.0, 100.0 * effective))
 
-    # Нелинейная шкала: 0.5 -> 62, 0.8 -> 86, 0.95 -> 96
-    score = 100.0 * (effective ** 0.7)
-    score = max(0.0, min(100.0, score))
-
-    # Сетка 3x3 по силуэту (для отладки)
+    # Сетка 3x3 по силуэту
     grid = []
     for gy in range(3):
         row = []
@@ -195,6 +221,7 @@ def _compute(bgr: np.ndarray):
         "texture_penalty": round(penalty, 3),
         "effective_skin": round(effective, 4),
         "person_coverage": round(person_coverage, 4),
+        "is_fill_background": bool(fill),
         "grid": grid,
         "score": round(score, 1),
     }
@@ -210,7 +237,7 @@ def analyze(image_bytes: bytes, max_side: int = 512) -> dict:
 # ---------- Визуализация ----------
 
 def render_debug(image_bytes: bytes, max_side: int = 512) -> bytes:
-    """PNG: зелёный контур силуэта, красным — кожа на человеке, сетка 3x3, подпись с метриками."""
+    """PNG: зелёный контур силуэта, красная кожа на человеке, сетка 3x3, подпись."""
     bgr = _prepare(image_bytes, max_side)
     result, person, skin_on_person = _compute(bgr)
 
@@ -219,22 +246,20 @@ def render_debug(image_bytes: bytes, max_side: int = 512) -> bytes:
     overlay[skin_on_person > 0] = (0, 0, 255)
     vis = cv2.addWeighted(vis, 0.6, overlay, 0.4, 0)
 
-    # Контур силуэта
     contours, _ = cv2.findContours(person, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     cv2.drawContours(vis, contours, -1, (0, 255, 0), 2)
 
-    # Сетка 3x3
     h, w = vis.shape[:2]
     for i in range(1, 3):
         cv2.line(vis, (w * i // 3, 0), (w * i // 3, h), (0, 255, 0), 1)
         cv2.line(vis, (0, h * i // 3), (w, h * i // 3), (0, 255, 0), 1)
 
-    # Подпись в углу
     label = (
         f"score={result['score']:.1f} "
         f"global={result['global_skin']:.2f} "
         f"person={result['skin_ratio_person']:.2f} "
-        f"cov={result['person_coverage']:.2f}"
+        f"cov={result['person_coverage']:.2f} "
+        f"fill={int(result['is_fill_background'])}"
     )
     font = cv2.FONT_HERSHEY_SIMPLEX
     scale, thick = 0.5, 1
