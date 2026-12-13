@@ -20,8 +20,7 @@ if not BOT_TOKEN:
     raise SystemExit("BOT_TOKEN не задан")
 
 DISCLAIMER = (
-    "⚠️ Это «индекс грязнульности» по фото. "
-    "Фото не сохраняются."
+    "(фото не сохраняются)"
 )
 
 # ---------- Telegram ----------
@@ -46,7 +45,10 @@ async def _process_photo(message: Message, data: bytes) -> None:
 
     text = (
         f"Индекс грязнульности: <b>{result['score']}/100</b>\n"
-        f"Сетка 3×3 (доля кожи, %):\n"
+        f"Кожа на человеке: {result['skin_ratio_person'] * 100:.1f}%\n"
+        f"Текстурный штраф: {result['texture_penalty']:.2f}\n"
+        f"Покрытие силуэта: {result['person_coverage'] * 100:.1f}%\n\n"
+        f"Сетка 3×3 (кожа/человек, %):\n"
         + "\n".join(" | ".join(f"{v * 100:5.1f}" for v in row) for row in result["grid"])
         + "\n\n" + DISCLAIMER
     )
@@ -56,7 +58,7 @@ async def _process_photo(message: Message, data: bytes) -> None:
         debug_png = render_debug(data)
         await message.reply_photo(
             BufferedInputFile(debug_png, filename="mask.png"),
-            caption="Красным — распознанная кожа, зелёным — сетка 3×3.",
+            caption="Зелёным — силуэт, красным — кожа на человеке, сетка 3×3.",
         )
     except Exception:
         log.exception("debug render failed")
@@ -74,7 +76,7 @@ async def on_photo(message: Message) -> None:
 async def on_document(message: Message) -> None:
     doc = message.document
     if not doc.mime_type or not doc.mime_type.startswith("image/"):
-        await message.reply("Пришли фото или изображение (JPEG/PNG).")
+        await message.reply("Пришли изображение (jpg/png) или фото.")
         return
     file = await bot.get_file(doc.file_id)
     buf = await bot.download_file(file.file_path)
@@ -83,6 +85,8 @@ async def on_document(message: Message) -> None:
 
 async def start_bot() -> None:
     log.info("Starting Telegram polling...")
+    # handle_signals=False обязателен: polling крутится в фоновом потоке,
+    # а add_signal_handler работает только в главном потоке интерпретатора.
     await dp.start_polling(bot, handle_signals=False)
 
 
