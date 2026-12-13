@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: dirtbot
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    envVars:
+      - key: BOT_TOKEN
+        sync: false  # Ключ: значение не записывается в файл, требуется ручной ввод в Dashboard
