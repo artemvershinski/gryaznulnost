@@ -40,47 +40,74 @@ async def _process_photo(message: Message, data: bytes) -> None:
     except ValueError as e:
         await message.reply(f"Не смог обработать фото: {e}")
         return
+    except Exception:
+        log.exception("analyze() упал с неожиданной ошибкой")
+        await message.reply("Ошибка при обработке фото. Попробуй другое.")
+        return
+
+    # Безопасное чтение полей с fallback-значениями
+    def g(key, default=0.0):
+        return result.get(key, default)
+
+    score = g("score")
+    skin = g("skin_score")
+    outfit = g("outfit_score")
+    makeup = g("makeup_score")
+    palette = g("palette_score")
+    dark = g("dark_score")
+    face = g("face_found", False)
+    notes = result.get("notes", [])
 
     text = (
-        f"Индекс грязнульности: <b>{result['score']}/100</b>\n"
-        f"Кожа на человеке: {result['skin_ratio_person'] * 100:.1f}%\n"
-        f"Кожа глобально: {result['global_skin'] * 100:.1f}%\n"
-        f"Покрытие силуэта: {result['person_coverage'] * 100:.1f}%\n"
-        f"Текстурный штраф: {result['texture_penalty']:.2f}\n"
-        f"Заливка фоном: {'да' if result['is_fill_background'] else 'нет'}\n\n"
-        f"Сетка 3×3 (кожа/человек, %):\n"
-        + "\n".join(" | ".join(f"{v * 100:5.1f}" for v in row) for row in result["grid"])
-        + "\n\n" + DISCLAIMER
+        f"Индекс грязнульности: <b>{score}/100</b>\n\n"
+        f"Кожа: {skin * 100:.1f}%\n"
+        f"Одежда: {outfit * 100:.1f}%\n"
+        f"Макияж: {makeup * 100:.1f}%\n"
+        f"Палитра: {palette * 100:.1f}%\n"
+        f"Тёмное: {dark * 100:.1f}%\n"
+        f"Лицо: {'найдено' if face else 'не найдено'}\n\n"
+        + DISCLAIMER
     )
     await message.reply(text, parse_mode="HTML")
+
+    if notes:
+        log.info("notes: %s", "; ".join(str(n) for n in notes))
 
     try:
         debug_png = render_debug(data)
         await message.reply_photo(
             BufferedInputFile(debug_png, filename="mask.png"),
-            caption="Зелёным — силуэт, красным — кожа на человеке, сетка 3×3.",
+            caption="Красным — кожа, зелёным — лицо, жёлтым — глаза, розовым — рот.",
         )
     except Exception:
-        log.exception("debug render failed")
+        log.exception("render_debug() упал")
 
 
 @dp.message(F.photo)
 async def on_photo(message: Message) -> None:
-    photo = message.photo[-1]
-    file = await bot.get_file(photo.file_id)
-    buf = await bot.download_file(file.file_path)
-    await _process_photo(message, buf.read())
+    try:
+        photo = message.photo[-1]
+        file = await bot.get_file(photo.file_id)
+        buf = await bot.download_file(file.file_path)
+        await _process_photo(message, buf.read())
+    except Exception:
+        log.exception("on_photo упал")
+        await message.reply("Не смог скачать фото. Попробуй ещё раз.")
 
 
 @dp.message(F.document)
 async def on_document(message: Message) -> None:
-    doc = message.document
-    if not doc.mime_type or not doc.mime_type.startswith("image/"):
-        await message.reply("Пришли изображение (jpg/png) или фото.")
-        return
-    file = await bot.get_file(doc.file_id)
-    buf = await bot.download_file(file.file_path)
-    await _process_photo(message, buf.read())
+    try:
+        doc = message.document
+        if not doc.mime_type or not doc.mime_type.startswith("image/"):
+            await message.reply("Пришли изображение (jpg/png) или фото.")
+            return
+        file = await bot.get_file(doc.file_id)
+        buf = await bot.download_file(file.file_path)
+        await _process_photo(message, buf.read())
+    except Exception:
+        log.exception("on_document упал")
+        await message.reply("Не смог обработать файл. Попробуй ещё раз.")
 
 
 async def start_bot() -> None:
