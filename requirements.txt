@@ -1,0 +1,5 @@
+aiogram==3.13.1
+opencv-python-headless==4.10.0.84
+numpy==1.26.4
+Flask==3.0.3
+python-dotenv==1.0.1
