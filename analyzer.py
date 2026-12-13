@@ -3,6 +3,9 @@ import numpy as np
 
 face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml')
 
+# ============================================================
+# БЛОК 1. Маска кожи
+# ============================================================
 def skin_mask(bgr: np.ndarray) -> np.ndarray:
     blur = cv2.GaussianBlur(bgr, (7, 7), 0)
     hsv = cv2.cvtColor(blur, cv2.COLOR_BGR2HSV)
@@ -17,6 +20,9 @@ def skin_mask(bgr: np.ndarray) -> np.ndarray:
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
     return mask
 
+# ============================================================
+# БЛОК 2. Лицо
+# ============================================================
 def find_face(bgr: np.ndarray):
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
     faces = face_cascade.detectMultiScale(gray, scaleFactor=1.05, minNeighbors=5, minSize=(30, 30))
@@ -24,8 +30,10 @@ def find_face(bgr: np.ndarray):
         return max(faces, key=lambda f: f[2] * f[3])
     return None
 
+# ============================================================
+# БЛОК 3. Силуэт с проверкой на человекоподобность
+# ============================================================
 def find_silhouette(bgr: np.ndarray, skin: np.ndarray):
-    """Возвращает маску силуэта или None, если силуэт не найден/слишком мал."""
     h, w = bgr.shape[:2]
     mask = np.full((h, w), cv2.GC_PR_BGD, np.uint8)
     mask[int(h*0.1):int(h*0.9), int(w*0.1):int(w*0.9)] = cv2.GC_PR_FGD
@@ -46,7 +54,6 @@ def find_silhouette(bgr: np.ndarray, skin: np.ndarray):
         pass
         
     person = np.where((mask == cv2.GC_FGD) | (mask == cv2.GC_PR_FGD), 255, 0).astype(np.uint8)
-    
     kernel = np.ones((15, 15), np.uint8)
     person = cv2.morphologyEx(person, cv2.MORPH_CLOSE, kernel)
     
@@ -55,17 +62,45 @@ def find_silhouette(bgr: np.ndarray, skin: np.ndarray):
         return None
         
     c = max(contours, key=cv2.contourArea)
-    person_area = cv2.contourArea(c)
+    area = cv2.contourArea(c)
     
-    # ЖЕСТКАЯ ПРОВЕРКА: если силуэт меньше 5% кадра или больше 95% - это не человек
     frame_area = h * w
-    if person_area < 0.05 * frame_area or person_area > 0.95 * frame_area:
+    if area < 0.05 * frame_area or area > 0.95 * frame_area:
+        return None
+        
+    x, y, bw, bh = cv2.boundingRect(c)
+    
+    aspect = bh / float(bw) if bw > 0 else 0
+    if aspect < 1.2 or aspect > 4.0:
+        return None
+        
+    hull = cv2.convexHull(c)
+    hull_area = cv2.contourArea(hull)
+    solidity = area / hull_area if hull_area > 0 else 0
+    if solidity < 0.55:
         return None
         
     person_clean = np.zeros((h, w), np.uint8)
     cv2.drawContours(person_clean, [c], -1, 255, -1)
+    
+    top_third_y = y + bh // 3
+    bottom_third_y = y + 2 * bh // 3
+    
+    top_slice = person_clean[top_third_y-5:top_third_y+5, x:x+bw]
+    bottom_slice = person_clean[bottom_third_y-5:bottom_third_y+5, x:x+bw]
+    
+    top_width = (top_slice > 0).sum(axis=1).max() if top_slice.size > 0 else 0
+    bottom_width = (bottom_slice > 0).sum(axis=1).max() if bottom_slice.size > 0 else 0
+    
+    if top_width > 0 and bottom_width > 0:
+        if top_width > bottom_width * 1.5:
+            return None
+
     return person_clean
 
+# ============================================================
+# БЛОК 4. Кожа на силуэте
+# ============================================================
 def compute_skin_on_silhouette(bgr: np.ndarray, skin: np.ndarray, person: np.ndarray):
     person_area = float((person > 0).sum())
     if person_area < 100:
@@ -74,6 +109,9 @@ def compute_skin_on_silhouette(bgr: np.ndarray, skin: np.ndarray, person: np.nda
     skin_area = float((skin_on_person > 0).sum())
     return float(max(0.0, min(1.0, skin_area / person_area)))
 
+# ============================================================
+# БЛОК 5. Доп. метрики
+# ============================================================
 def compute_outfit_score(bgr, face):
     h, w = bgr.shape[:2]
     if face is not None:
@@ -123,6 +161,9 @@ def compute_accessories(bgr, face):
             if ((ss_n > 150) & (vv_n > 150)).sum() / (ss_n.size) > 0.05: score += 0.2
     return float(min(1.0, score))
 
+# ============================================================
+# БЛОК 6. Главный расчёт
+# ============================================================
 def _compute(image_bytes: bytes, max_side: int = 768):
     arr = np.frombuffer(image_bytes, dtype=np.uint8)
     bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
@@ -137,7 +178,6 @@ def _compute(image_bytes: bytes, max_side: int = 768):
     skin = skin_mask(bgr)
     person = find_silhouette(bgr, skin)
     
-    # ЖЕСТКИЙ ОТСЕВ: если силуэт не найден, возвращаем None
     if person is None:
         return None, bgr, skin, None, face
 
@@ -155,10 +195,17 @@ def _compute(image_bytes: bytes, max_side: int = 768):
         final = base + (0.05 if face is not None else 0.0)
 
     final = float(max(0.0, min(1.0, final)))
-    score = round(final * 10.0) * 10.0
+    raw_score = round(final * 100.0, 1)
+
+    # --- ПРАВИЛО +15 ---
+    if raw_score > 20.0:
+        score = min(100.0, raw_score + 15.0)
+    else:
+        score = raw_score
 
     return {
-        "score": score,
+        "score": round(score, 1),
+        "base_score": round(raw_score, 1),
         "skin_ratio": round(skin_ratio, 3),
         "outfit_score": round(outfit_score, 3),
         "makeup_score": round(makeup_score, 3),
@@ -170,6 +217,9 @@ def analyze(image_bytes: bytes, max_side: int = 768) -> dict:
     result, _, _, _, _ = _compute(image_bytes, max_side)
     return result
 
+# ============================================================
+# БЛОК 7. Визуализация (только для админа)
+# ============================================================
 def render_debug(image_bytes: bytes, max_side: int = 768) -> bytes:
     result, bgr, skin, person, face = _compute(image_bytes, max_side)
     if result is None:
@@ -188,7 +238,7 @@ def render_debug(image_bytes: bytes, max_side: int = 768) -> bytes:
         fx, fy, fw, fh = face
         cv2.rectangle(vis, (fx, fy), (fx + fw, fy + fh), (255, 0, 0), 2)
 
-    label = f"score={result['score']:.0f} skin={result['skin_ratio']:.2f} outfit={result['outfit_score']:.2f}"
+    label = f"score={result['score']:.0f} (base={result['base_score']:.0f}) skin={result['skin_ratio']:.2f} outfit={result['outfit_score']:.2f}"
     cv2.rectangle(vis, (0, 0), (vis.shape[1], 30), (0, 0, 0), -1)
     cv2.putText(vis, label, (5, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
 
