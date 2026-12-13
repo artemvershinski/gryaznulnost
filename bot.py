@@ -19,9 +19,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 if not BOT_TOKEN:
     raise SystemExit("BOT_TOKEN не задан")
 
-DISCLAIMER = (
-    "(фото не сохраняются)"
-)
+DISCLAIMER = "(фото не сохраняются)"
 
 # ---------- Telegram ----------
 
@@ -44,14 +42,15 @@ async def _process_photo(message: Message, data: bytes) -> None:
         return
 
     text = (
-             text = (
-         f"Индекс грязнульности: <b>{result['score']}/100</b>\n"
-         f"Кожа на человеке: {result['skin_ratio_person'] * 100:.1f}%\n"
+        f"Индекс грязнульности: <b>{result['score']}/100</b>\n"
+        f"Кожа на человеке: {result['skin_ratio_person'] * 100:.1f}%\n"
         f"Кожа глобально: {result['global_skin'] * 100:.1f}%\n"
-         f"Текстурный штраф: {result['texture_penalty']:.2f}\n"
         f"Покрытие силуэта: {result['person_coverage'] * 100:.1f}%\n"
-        f"Silhouette coverage: {result['person_coverage'] * 100:.1f}%\n\n"
-         f"Сетка 3×3 (кожа/человек, %):\n"
+        f"Текстурный штраф: {result['texture_penalty']:.2f}\n"
+        f"Заливка фоном: {'да' if result['is_fill_background'] else 'нет'}\n\n"
+        f"Сетка 3×3 (кожа/человек, %):\n"
+        + "\n".join(" | ".join(f"{v * 100:5.1f}" for v in row) for row in result["grid"])
+        + "\n\n" + DISCLAIMER
     )
     await message.reply(text, parse_mode="HTML")
 
@@ -86,12 +85,10 @@ async def on_document(message: Message) -> None:
 
 async def start_bot() -> None:
     log.info("Starting Telegram polling...")
-    # handle_signals=False обязателен: polling крутится в фоновом потоке,
-    # а add_signal_handler работает только в главном потоке интерпретатора.
     await dp.start_polling(bot, handle_signals=False)
 
 
-# ---------- Flask (health check для Render + UptimeRobot) ----------
+# ---------- Flask ----------
 
 web_app = Flask(__name__)
 
