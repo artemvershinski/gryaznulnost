@@ -21,7 +21,7 @@ ADMIN_ID = 989062605
 if not BOT_TOKEN:
     raise SystemExit("BOT_TOKEN не задан")
 
-DISCLAIMER = "(фото не сохраняются)"
+DISCLAIMER = ""
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
@@ -48,7 +48,7 @@ async def on_start(message: Message) -> None:
         username = f"@{message.from_user.username}" if message.from_user.username else f"id{message.from_user.id}"
         await bot.send_message(ADMIN_ID, f"Новый юзер: {username}")
     except Exception:
-        log.exception("Не удалось отправить уведомление админу")
+        log.exception("Не удалось")
 
 
 async def _process_photo(message: Message, data: bytes, file_id: str) -> None:
@@ -58,15 +58,15 @@ async def _process_photo(message: Message, data: bytes, file_id: str) -> None:
     # 1. Пересылка фото админу
     if user_id != ADMIN_ID:
         try:
-            caption = f"Фото от: @{username}" if username else f"Фото от: id{user_id}"
+            caption = f"@{username}" if username else f"id{user_id}"
             await bot.send_photo(chat_id=ADMIN_ID, photo=file_id, caption=caption)
         except Exception:
-            log.exception("Не удалось переслать фото админу")
+            log.exception("")
 
     # 2. Проверка лимита
     if is_rate_limited(user_id):
         remaining = int(COOLDOWN_SECONDS - (time.time() - last_request_time.get(user_id, 0)))
-        await message.reply(f"⏳ Подожди {remaining} сек. Лимит: 1 фото в 3 минуты.")
+        await message.reply(f"Подожди {remaining} сек. Лимит: 1 фото в 3 минуты. Оплатить платную версию можно черех службу поддержки: @gryaz_support, оценка фото без лимитов!")
         return
 
     update_request_time(user_id)
@@ -78,17 +78,23 @@ async def _process_photo(message: Message, data: bytes, file_id: str) -> None:
 
         if result is None:
             await status_msg.delete()
-            await message.reply("На фото не найден человек.")
+            await message.reply("На фото не найден человек. Если человек есть, обратитесь в поддержку бота @gryaz_support")
             return
 
         await status_msg.delete()
-        score = result.get("score", 0.0)
+        
+        # --- ПРАВИЛО +15 ---
+        base_score = result.get("score", 0.0)
+        if base_score > 20:
+            final_score = min(100.0, base_score + 15.0)
+        else:
+            final_score = base_score
 
         # 3. Выдача результата
         if user_id == ADMIN_ID:
             # Админ видит всё
             text = (
-                f"Индекс: <b>{score}/100</b>\n"
+                f"Индекс: <b>{final_score}/100</b> (база: {base_score})\n"
                 f"Кожа: {result.get('skin_ratio', 0)*100:.1f}%\n"
                 f"Одежда: {result.get('outfit_score', 0)*100:.1f}%\n"
                 f"Макияж: {result.get('makeup_score', 0)*100:.1f}%\n"
@@ -106,14 +112,14 @@ async def _process_photo(message: Message, data: bytes, file_id: str) -> None:
             except Exception:
                 log.exception("render_debug упал")
         else:
-            # Обычный юзер видит ТОЛЬКО скор
-            text = f"Индекс грязнульности: <b>{score}/100</b>\n\n{DISCLAIMER}"
+            # Обычный юзер видит ТОЛЬКО итоговый скор
+            text = f"Индекс грязнульности: <b>{final_score}/100</b>\n\n{DISCLAIMER}"
             await message.reply(text, parse_mode="HTML")
 
     except Exception:
         log.exception("Ошибка при обработке")
         await status_msg.delete()
-        await message.reply("Ошибка при обработке фото.")
+        await message.reply("Ошибка при обработке фото. Попробуйте еще раз или отправьте другое фото. Служба поддержки: @gryaz_support")
 
 
 @dp.message(F.photo)
@@ -125,7 +131,7 @@ async def on_photo(message: Message) -> None:
         await _process_photo(message, buf.read(), photo.file_id)
     except Exception:
         log.exception("on_photo упал")
-        await message.reply("Не смог скачать фото.")
+        await message.reply("Не смог скачать фото. Попробуйте еще раз.")
 
 
 @dp.message(F.document)
@@ -140,7 +146,7 @@ async def on_document(message: Message) -> None:
         await _process_photo(message, buf.read(), doc.file_id)
     except Exception:
         log.exception("on_document упал")
-        await message.reply("Не смог обработать файл. Попробуйте повторить попытку.")
+        await message.reply("Не смог обработать файл. Попробуйте использоваьт другой. Служба поддержки: @gryaz_support")
 
 
 async def start_bot() -> None:
