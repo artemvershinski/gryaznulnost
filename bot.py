@@ -44,13 +44,14 @@ async def _process_photo(message: Message, data: bytes) -> None:
         return
 
     text = (
-        f"Индекс грязнульности: <b>{result['score']}/100</b>\n"
-        f"Кожа на человеке: {result['skin_ratio_person'] * 100:.1f}%\n"
-        f"Текстурный штраф: {result['texture_penalty']:.2f}\n"
-        f"Покрытие силуэта: {result['person_coverage'] * 100:.1f}%\n\n"
-        f"Сетка 3×3 (кожа/человек, %):\n"
-        + "\n".join(" | ".join(f"{v * 100:5.1f}" for v in row) for row in result["grid"])
-        + "\n\n" + DISCLAIMER
+             text = (
+         f"Индекс грязнульности: <b>{result['score']}/100</b>\n"
+         f"Кожа на человеке: {result['skin_ratio_person'] * 100:.1f}%\n"
+        f"Кожа глобально: {result['global_skin'] * 100:.1f}%\n"
+         f"Текстурный штраф: {result['texture_penalty']:.2f}\n"
+        f"Покрытие силуэта: {result['person_coverage'] * 100:.1f}%\n"
+        f"Silhouette coverage: {result['person_coverage'] * 100:.1f}%\n\n"
+         f"Сетка 3×3 (кожа/человек, %):\n"
     )
     await message.reply(text, parse_mode="HTML")
 
