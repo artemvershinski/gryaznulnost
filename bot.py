@@ -20,7 +20,7 @@ if not BOT_TOKEN:
     raise SystemExit("BOT_TOKEN не задан")
 
 DISCLAIMER = (
-    "⚠️ Это «индекс грязнульности» по фото."
+    "⚠️ Это «индекс грязнульности» по фото. "
     "Фото не сохраняются."
 )
 
@@ -74,7 +74,7 @@ async def on_photo(message: Message) -> None:
 async def on_document(message: Message) -> None:
     doc = message.document
     if not doc.mime_type or not doc.mime_type.startswith("image/"):
-        await message.reply("Пришли изображение (jpg/png) или фото.")
+        await message.reply("Пришли фото или изображение (JPEG/PNG).")
         return
     file = await bot.get_file(doc.file_id)
     buf = await bot.download_file(file.file_path)
@@ -83,19 +83,22 @@ async def on_document(message: Message) -> None:
 
 async def start_bot() -> None:
     log.info("Starting Telegram polling...")
-    await dp.start_polling(bot)
+    await dp.start_polling(bot, handle_signals=False)
 
 
+# ---------- Flask (health check для Render + UptimeRobot) ----------
 
 web_app = Flask(__name__)
 
 
 @web_app.route("/")
 @web_app.route("/health")
+@web_app.route("/healthz")
 def health():
     return "Bot is running", 200
 
 
+# ---------- Entrypoint ----------
 
 def _run_bot_thread() -> None:
     try:
